@@ -1,4 +1,8 @@
 ﻿# V Rising 輪流開服工具 - 選單主程式（請雙擊 start.bat 執行）
+param(
+    # watch.bat 用：跳過選單，直接顯示連線位址並即時監看誰連進來
+    [switch]$Watch
+)
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
@@ -193,15 +197,25 @@ function Invoke-OpenServer {
         return
     }
     Write-Step '向 GitHub 確認有沒有人正在開...'
-    $lockResult = Lock-Server -Config $Config
+    # 連線位址會一起寫進鎖裡，朋友用選單 4 / 6 就能看到要連哪裡
+    $myAddress = (Get-ConnectAddress $Config).Address
+    $lockResult = Lock-Server -Config $Config -Address $myAddress
     $resume = $false
     if (-not $lockResult.Acquired) {
         if (Test-LockMine $lockResult.Lock $Config) {
             Write-Warn '鎖是你自己的（上次可能沒有正常關服），直接接著開。'
             $resume = $true
+            try {
+                if (Update-LockAddress -Config $Config -Address $myAddress) { Write-Info "已把連線位址 $myAddress 更新到 GitHub。" }
+            }
+            catch {
+                Write-Warn '連線位址沒有成功更新到 GitHub（不影響開服；朋友改用你貼給他的位址即可）：'
+                Write-Warn $_.Exception.Message
+            }
         }
         else {
             Write-Fail "無法開服，因為有人正在開：$(Format-LockText $lockResult.Lock)"
+            Write-HostAddressHint $lockResult.Lock
             Write-Info '請等對方關服（選單 2）之後再試。如果對方電腦當機了，和對方確認後可用選單 5 強制解鎖。'
             return
         }
@@ -216,6 +230,9 @@ function Invoke-OpenServer {
             if (-not $resume) { Unlock-AfterFailure -UserName $Config.userName -Why '使用者取消' -Lock $lockResult.Lock }
             return
         }
+        # 下載的設定檔可能把 Secure 帶回 true，所以每次開服前都檢查
+        $secureNote = Set-SecureOff -Config $Config
+        if ($secureNote) { Write-Warn $secureNote }
         $note = Set-AutoSaveCount -Config $Config -Shared $Shared
         if ($note) { Write-Info $note }
         Write-Step '啟動伺服器...'
@@ -229,6 +246,8 @@ function Invoke-OpenServer {
     Write-Ok "伺服器已啟動（程序編號 $($process.Id)），會另外跳出一個黑色視窗，那就是伺服器。"
     Write-Warn '重要：玩完之後請回到這個工具選「2. 關伺服器並上傳存檔」。'
     Write-Warn '      不要直接按伺服器視窗的 X，否則存檔可能損壞，朋友也拿不到進度。'
+    Write-Host ''
+    Invoke-WatchPlayers -Config $Config
 }
 
 # ---------------------------------------------------------------- 2. 關伺服器並上傳存檔
@@ -358,6 +377,7 @@ function Invoke-ShowStatus {
     }
     else {
         Write-Warn "目前有人在開：$(Format-LockText $lock)"
+        Write-HostAddressHint $lock
     }
     if ($null -ne (Get-ServerProcess $Config)) { Write-Info '這台電腦：伺服器執行中。' } else { Write-Info '這台電腦：伺服器沒有在執行。' }
 
@@ -413,6 +433,163 @@ function Invoke-ForceUnlock {
     }
 }
 
+# ---------------------------------------------------------------- 6. 連線位址
+
+function Show-ConnectInfo {
+    # 顯示朋友要用的連線資訊（Tailscale IP:Port）
+    param($Config)
+    Write-Host ''
+    Write-Host '----- 給朋友的連線資訊 -----' -ForegroundColor Cyan
+    $connect = Get-ConnectAddress $Config
+    if (-not $connect.Address) {
+        Write-Fail '  抓不到這台電腦的 Tailscale 位址，所以沒辦法給朋友連線位址。'
+        Write-Fail "  原因：$($connect.Reason)"
+        Write-Fail "  解法：$($connect.Fix)"
+        Write-Info '  （伺服器本身不受影響；處理好之後選單 6 就能拿到位址。）'
+        return
+    }
+    Write-Ok "  連線位址：$($connect.Address)"
+    Write-Info '  朋友的操作：在遊戲的「直接連線」視窗貼上這個位址。'
+    Write-Warn '  注意：「區域網路伺服器」不要勾！勾了會卡在載入。'
+    Write-Info '  朋友的電腦也要開著 Tailscale，並且和你在同一個 Tailscale 網路。'
+    Write-Info '  start.bat 的選單 6 可以把位址複製到剪貼簿，方便貼到 LINE。'
+}
+
+function Write-HostAddressHint {
+    # 別人在開服時，顯示要連去哪裡
+    param($Lock)
+    if ($Lock.address) {
+        Write-Ok "要連進去玩：在遊戲的「直接連線」輸入 $($Lock.address)（「區域網路伺服器」不要勾）。"
+        Write-Info '選單 6 可以直接把這個位址複製到剪貼簿。你的電腦也要開著 Tailscale。'
+    }
+    else {
+        Write-Info "（$($Lock.user) 開服時沒有抓到 Tailscale 位址，請直接問對方連線位址。）"
+    }
+}
+
+function Copy-AddressToClipboard {
+    # 回傳 $true = 複製成功
+    param([string]$Address)
+    try {
+        Set-Clipboard -Value $Address
+    }
+    catch {
+        Write-Fail "複製到剪貼簿失敗：$($_.Exception.Message)"
+        Write-Info "請手動選取複製這個位址：$Address"
+        return $false
+    }
+    Write-Ok "已複製到剪貼簿：$Address"
+    return $true
+}
+
+function Invoke-CopyAddress {
+    param($Config)
+    # 先看是誰在開：別人在開就複製「對方」的位址，否則複製這台電腦的位址
+    try {
+        Sync-MainBranch
+    }
+    catch {
+        Write-Warn '連不上 GitHub，無法確認現在是誰在開，改用這台電腦上次看到的狀態：'
+        Write-Warn $_.Exception.Message
+    }
+    $lock = Get-LockInfo
+    if ($null -ne $lock -and -not (Test-LockMine $lock $Config)) {
+        Write-Info "目前是 $($lock.user) 在開伺服器。"
+        if (-not $lock.address) {
+            Write-Fail "$($lock.user) 開服時沒有抓到 Tailscale 位址，所以沒有東西可以複製。請直接問對方連線位址。"
+            return
+        }
+        if (Copy-AddressToClipboard $lock.address) {
+            Write-Info '在遊戲的「直接連線」視窗按 Ctrl+V 貼上即可。'
+            Write-Warn '「區域網路伺服器」不要勾！勾了會卡在載入。你的電腦也要開著 Tailscale。'
+        }
+        return
+    }
+
+    $connect = Get-ConnectAddress $Config
+    if (-not $connect.Address) {
+        Write-Fail '抓不到這台電腦的 Tailscale 位址，沒有複製任何東西。'
+        Write-Fail "  原因：$($connect.Reason)"
+        Write-Fail "  解法：$($connect.Fix)"
+        return
+    }
+    if (-not (Copy-AddressToClipboard $connect.Address)) { return }
+    Write-Info '到 LINE 按 Ctrl+V 貼上傳給朋友。朋友在「直接連線」貼上位址即可。'
+    Write-Warn '提醒朋友：「區域網路伺服器」不要勾！勾了會卡在載入。'
+    if ($null -eq (Get-ServerProcess $Config)) {
+        Write-Warn '（伺服器目前沒有在這台電腦上執行，朋友現在還連不進來；先用選單 1 開服。）'
+    }
+}
+
+# ---------------------------------------------------------------- 7. 誰在線上
+
+function Write-PlayerEvent {
+    param($PlayerEvent)
+    $time = Get-Date -Format 'HH:mm:ss'
+    switch ($PlayerEvent.Type) {
+        'Join' { Write-Ok "[$time] 進來了：$($PlayerEvent.Display)" }
+        'Leave' { Write-Warn "[$time] 離開了：$($PlayerEvent.Display)" }
+        'AuthFailed' {
+            Write-Fail "[$time] 有人連線失敗：身份驗證錯誤（沒進得來）"
+            Write-Fail '           通常是 Secure 設定的問題：用選單 2 關服、再用選單 1 重開，工具會自動把 Secure 改成 false。'
+        }
+    }
+}
+
+function Write-OnlineList {
+    param([System.Collections.Specialized.OrderedDictionary]$Online)
+    if ($Online.Count -eq 0) {
+        Write-Info '目前線上：沒有人'
+        return
+    }
+    Write-Ok "目前線上（$($Online.Count) 人）："
+    foreach ($player in $Online.Values) { Write-Ok "  - $(Format-PlayerName $player)" }
+}
+
+function Invoke-WatchPlayers {
+    param($Config)
+    if ($null -eq (Get-ServerProcess $Config)) {
+        Write-Warn '伺服器沒有在這台電腦上執行，所以沒有人在線上。（只有開服的那台電腦看得到誰連進來。）'
+        Write-Info '要開服請雙擊 start.bat 選 1。'
+        return
+    }
+    Show-ConnectInfo -Config $Config
+    Write-Host ''
+    Write-Host '----- 朋友有沒有連上 -----' -ForegroundColor Cyan
+    $online = New-Object System.Collections.Specialized.OrderedDictionary
+    $chunk = Read-ServerLogChunk -Config $Config -Offset 0
+    [void](Update-OnlinePlayers -Online $online -Events (Get-PlayerEvents $chunk.Text))
+    Write-OnlineList $online
+    if ([Console]::IsInputRedirected) { return }
+
+    Write-Host ''
+    Write-Info '即時監看中：有人進來或離開會顯示在下面（進來時會有提示音）。按 Enter 回選單。'
+    $offset = $chunk.NextOffset
+    while ($true) {
+        $stop = $false
+        for ($i = 0; $i -lt 10 -and -not $stop; $i++) {
+            while ([Console]::KeyAvailable) {
+                if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::Enter) { $stop = $true }
+            }
+            if (-not $stop) { Start-Sleep -Milliseconds 200 }
+        }
+        if ($stop) { return }
+        if ($null -eq (Get-ServerProcess $Config)) {
+            Write-Warn '伺服器已經關閉，停止監看。'
+            return
+        }
+        $chunk = Read-ServerLogChunk -Config $Config -Offset $offset
+        if ($chunk.NextOffset -lt $offset) { $online.Clear() }
+        $offset = $chunk.NextOffset
+        $notable = Update-OnlinePlayers -Online $online -Events (Get-PlayerEvents $chunk.Text)
+        foreach ($playerEvent in $notable) {
+            Write-PlayerEvent $playerEvent
+            if ($playerEvent.Type -eq 'Join') { [Console]::Beep(880, 200) }
+        }
+        if ($notable.Count -gt 0) { Write-OnlineList $online }
+    }
+}
+
 # ---------------------------------------------------------------- 主選單
 
 function Show-Menu {
@@ -421,12 +598,31 @@ function Show-Menu {
     Write-Host '==============================================' -ForegroundColor Cyan
     Write-Host '   V Rising 輪流開服工具' -ForegroundColor Cyan
     Write-Host "   使用者：$($Config.userName)" -ForegroundColor Cyan
+    try {
+        if ($null -ne (Get-ServerProcess $Config)) {
+            $names = Get-OnlinePlayerNames $Config
+            if ($names.Count -gt 0) {
+                Write-Host "   伺服器：執行中｜線上 $($names.Count) 人：$($names -join '、')" -ForegroundColor Green
+            }
+            else {
+                Write-Host '   伺服器：執行中｜線上：沒有人' -ForegroundColor Green
+            }
+        }
+        else {
+            Write-Host '   伺服器：這台電腦沒有在開' -ForegroundColor DarkGray
+        }
+    }
+    catch {
+        Write-Warn "   （讀不到伺服器狀態：$($_.Exception.Message)）"
+    }
     Write-Host '==============================================' -ForegroundColor Cyan
     Write-Host '  1. 開伺服器'
     Write-Host '  2. 關伺服器並上傳存檔'
     Write-Host '  3. 只下載最新存檔'
     Write-Host '  4. 查看目前誰在開'
     Write-Host '  5. 強制解鎖（當機時用）'
+    Write-Host '  6. 複製連線位址（貼給朋友）'
+    Write-Host '  7. 連線資訊＋看朋友有沒有連上（即時）'
     Write-Host '  0. 離開'
     Write-Host ''
 }
@@ -449,9 +645,20 @@ function Start-Tool {
         return 1
     }
 
+    if ($Watch) {
+        try {
+            Invoke-WatchPlayers -Config $config
+        }
+        catch {
+            Write-Fail $_.Exception.Message
+            return 1
+        }
+        return 0
+    }
+
     while ($true) {
         Show-Menu $config
-        $choice = Read-Choice '請輸入數字後按 Enter' @('1', '2', '3', '4', '5', '0')
+        $choice = Read-Choice '請輸入數字後按 Enter' @('1', '2', '3', '4', '5', '6', '7', '0')
         if ($choice -eq '0') {
             if ($null -ne (Get-ServerProcess $config)) {
                 Write-Warn '提醒：伺服器還在執行。玩完記得再打開這個工具選 2 關服並上傳存檔。'
@@ -469,6 +676,8 @@ function Start-Tool {
                 '3' { Invoke-DownloadOnly -Config $config -Shared $shared }
                 '4' { Invoke-ShowStatus -Config $config -Shared $shared }
                 '5' { Invoke-ForceUnlock -Config $config }
+                '6' { Invoke-CopyAddress -Config $config }
+                '7' { Invoke-WatchPlayers -Config $config }
             }
         }
         catch {

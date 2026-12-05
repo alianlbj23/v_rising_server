@@ -196,6 +196,32 @@ Describe 'Lock' {
         Test-LockMine $second.Lock $script:ConfigB | Should Be $false
         Format-LockText $second.Lock | Should Match '玩家A'
     }
+    It 'stores a valid connect address in the lock and drops a bad one' {
+        Use-PlayerA
+        Unlock-Server -Message 'reset' -ExpectedLock (Get-LockInfo) | Should Be $true
+        (Lock-Server -Config $script:ConfigA -Address 'evil.example.com:9876').Acquired | Should Be $true
+        (Get-LockInfo).address | Should Be ''
+        Update-LockAddress -Config $script:ConfigA -Address '100.101.150.6:9876' | Should Be $true
+        Update-LockAddress -Config $script:ConfigA -Address '100.101.150.6:9876' | Should Be $false
+        Update-LockAddress -Config $script:ConfigA -Address 'not-an-address' | Should Be $false
+        Use-PlayerB
+        $seen = Lock-Server -Config $script:ConfigB
+        $seen.Acquired | Should Be $false
+        $seen.Lock.address | Should Be '100.101.150.6:9876'
+        Update-LockAddress -Config $script:ConfigB -Address '100.70.1.1:9876' | Should Be $false
+        Test-ConnectAddress '100.101.150.6:9876' | Should Be $true
+        Test-ConnectAddress '192.168.1.5:9876' | Should Be $false
+        Test-ConnectAddress '100.101.150.6:99999' | Should Be $false
+        Test-ConnectAddress '100.101.150.6' | Should Be $false
+    }
+    It 'ignores a tampered address in lock.json' {
+        Use-PlayerA
+        $path = Join-Path $script:CloneA 'lock.json'
+        $original = [System.IO.File]::ReadAllText($path)
+        [System.IO.File]::WriteAllText($path, '{"user":"x","machine":"m","startedAt":"t","address":"8.8.8.8:9876 && calc"}')
+        (Get-LockInfo).address | Should Be ''
+        [System.IO.File]::WriteAllText($path, $original)
+    }
     It 'recognises the owner of the lock' {
         Use-PlayerA
         Test-LockMine (Get-LockInfo) $script:ConfigA | Should Be $true
@@ -306,6 +332,140 @@ Describe 'Save upload and download' {
         $empty = Join-Path $script:Sandbox 'empty-snapshot'
         [void](New-Item -ItemType Directory -Path $empty -Force)
         { Install-SaveSnapshot -Config $script:ConfigA -SnapshotDir $empty } | Should Throw '不完整'
+    }
+}
+
+Describe 'Secure setting and connection address' {
+    $server = New-FakeServer -Name 'serverSecure'
+    $config = [pscustomobject]@{ serverPath = $server; userName = 'S' }
+    $settingsPath = Join-Path $server 'save-data\Settings\ServerHostSettings.json'
+    It 'turns Secure true into false and touches nothing else' {
+        [void](New-Item -ItemType Directory -Path (Split-Path -Parent $settingsPath) -Force)
+        $before = "{`r`n  `"Name`": `"My Server`",`r`n  `"Port`": 9876,`r`n  `"Secure`": true,`r`n  `"ListOnSteam`": false,`r`n  `"Rcon`": { `"Enabled`": false }`r`n}`r`n"
+        [System.IO.File]::WriteAllText($settingsPath, $before)
+        Set-SecureOff -Config $config | Should Match 'Secure 改成 false'
+        [System.IO.File]::ReadAllText($settingsPath) | Should Be $before.Replace('"Secure": true', '"Secure": false')
+    }
+    It 'does nothing when Secure is already false' {
+        $before = [System.IO.File]::ReadAllText($settingsPath)
+        Set-SecureOff -Config $config | Should Be $null
+        [System.IO.File]::ReadAllText($settingsPath) | Should Be $before
+    }
+    It 'adds Secure false when the field is missing' {
+        [System.IO.File]::WriteAllText($settingsPath, "{`n  `"Port`": 9876`n}`n")
+        Set-SecureOff -Config $config | Should Match 'false'
+        $json = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+        $json.Secure | Should Be $false
+        $json.Port | Should Be 9876
+    }
+    It 'creates the settings file from the server default when missing' {
+        Remove-Item -LiteralPath $settingsPath
+        [System.IO.File]::WriteAllText((Join-Path $server 'VRisingServer_Data\StreamingAssets\Settings\ServerHostSettings.json'), "{`n  `"Port`": 9876,`n  `"Secure`": true,`n  `"AutoSaveCount`": 10`n}`n")
+        Set-SecureOff -Config $config | Should Match 'false'
+        ([System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json).Secure | Should Be $false
+    }
+    It 'fails clearly when no settings file can be found at all' {
+        $bare = Join-Path $script:Sandbox 'serverBare'
+        [void](New-Item -ItemType Directory -Path $bare -Force)
+        { Set-SecureOff -Config ([pscustomobject]@{ serverPath = $bare; userName = 'S' }) } | Should Throw '解法'
+    }
+    It 'reads the game port and falls back to 9876' {
+        Get-ServerPort $config | Should Be 9876
+        [System.IO.File]::WriteAllText($settingsPath, "{`n  `"Port`": 27015,`n  `"QueryPort`": 27016,`n  `"Secure`": false`n}`n")
+        Get-ServerPort $config | Should Be 27015
+        [System.IO.File]::WriteAllText($settingsPath, "{`n  `"Port`": 99999`n}`n")
+        Get-ServerPort $config | Should Be 9876
+        Get-ServerPort ([pscustomobject]@{ serverPath = (Join-Path $script:Sandbox 'nope'); userName = 'S' }) | Should Be 9876
+    }
+    It 'recognises Tailscale addresses only' {
+        Test-TailscaleIPv4 '100.101.150.6' | Should Be $true
+        Test-TailscaleIPv4 '100.64.0.1' | Should Be $true
+        Test-TailscaleIPv4 '100.128.0.1' | Should Be $false
+        Test-TailscaleIPv4 '192.168.1.5' | Should Be $false
+        Test-TailscaleIPv4 'fd7a:115c:a1e0::1' | Should Be $false
+        Test-TailscaleIPv4 '' | Should Be $false
+    }
+    It 'picks the IPv4 address from a running Tailscale status' {
+        $result = ConvertFrom-TailscaleStatus '{"BackendState":"Running","TailscaleIPs":["fd7a:115c:a1e0::1","100.101.150.6"]}'
+        $result.Ip | Should Be '100.101.150.6'
+        (ConvertFrom-TailscaleStatus '{"BackendState":"Running","Self":{"TailscaleIPs":["100.70.1.2"]}}').Ip | Should Be '100.70.1.2'
+    }
+    It 'explains what to do when Tailscale is not usable' {
+        $login = ConvertFrom-TailscaleStatus '{"BackendState":"NeedsLogin","TailscaleIPs":null}'
+        $login.Ip | Should Be ''
+        $login.Reason | Should Match '還沒登入'
+        $login.Fix | Should Match 'Log in'
+        (ConvertFrom-TailscaleStatus '{"BackendState":"Stopped"}').Fix | Should Match 'Connect'
+        (ConvertFrom-TailscaleStatus '{"BackendState":"Starting"}').Reason | Should Match '啟動中'
+        (ConvertFrom-TailscaleStatus '{"BackendState":"Running","TailscaleIPs":[]}').Ip | Should Be ''
+        (ConvertFrom-TailscaleStatus 'not json at all').Reason | Should Match '看不懂'
+    }
+    It 'reports a missing Tailscale install with a fix' {
+        Mock Find-TailscaleExe { return $null }
+        $result = Get-ConnectAddress $config
+        $result.Address | Should Be ''
+        $result.Reason | Should Match '沒有安裝'
+        $result.Fix | Should Match 'tailscale.com'
+    }
+    It 'builds IP:port from Tailscale and the settings file' {
+        [System.IO.File]::WriteAllText($settingsPath, "{`n  `"Port`": 9876,`n  `"Secure`": false`n}`n")
+        Mock Get-TailscaleIPv4 { return (New-TailscaleResult -Ip '100.101.150.6') }
+        (Get-ConnectAddress $config).Address | Should Be '100.101.150.6:9876'
+    }
+}
+
+Describe 'Online players from the server log' {
+    $server = New-FakeServer -Name 'serverLog'
+    $config = [pscustomobject]@{ serverPath = $server; userName = 'L' }
+    $logPath = Join-Path $server 'logs\VRisingServer.log'
+    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $logPath) -Force)
+    $log = @(
+        "some other line",
+        "User '{Steam 1507392431}' '76561198978928647', approvedUserIndex: 0, Character: '' connected as ID '0,1', Entity '559406,16'.",
+        "NetConnection '{Steam 761108752}' was disconnected. Reason: 'AuthTicketNetworkIdentityFailure' PlatformId: 76561198292343723",
+        "User '{Steam 761108752}' disconnected. approvedUserIndex: 1 Reason: AuthenticationError ",
+        "User '{Steam 1507392431}' disconnected. approvedUserIndex: 0 Reason: LeftGame k_ESteamNetworkingConnectionState_ClosedByPeer",
+        "User '{Steam 4289046011}' '76561198978928647', approvedUserIndex: 1, Character: 'Devin' connected as ID '0,1', Entity '559406,16'.",
+        "User '{Steam 555}' '76561190000000001', approvedUserIndex: 2, Character: '' connected as ID '0,2', Entity '1,1'."
+    ) -join "`r`n"
+    It 'parses join, leave and failed-login events in order' {
+        $events = Get-PlayerEvents ($log + "`r`n")
+        ($events | ForEach-Object { $_.Type }) -join ',' | Should Be 'Join,AuthFailed,Leave,Join,Join'
+        $events[3].Name | Should Be 'Devin'
+        $events[3].PlatformId | Should Be '76561198978928647'
+    }
+    It 'returns no events for unrelated text' {
+        (Get-PlayerEvents "hello`nworld").Count | Should Be 0
+        (Get-PlayerEvents '').Count | Should Be 0
+    }
+    It 'tracks who is online and reports notable events' {
+        $online = New-Object System.Collections.Specialized.OrderedDictionary
+        $notable = Update-OnlinePlayers -Online $online -Events (Get-PlayerEvents $log)
+        $online.Count | Should Be 2
+        ($notable | ForEach-Object { $_.Type }) -join ',' | Should Be 'Join,AuthFailed,Leave,Join,Join'
+        $notable[3].Display | Should Be 'Devin'
+        $notable[4].Display | Should Match '76561190000000001'
+    }
+    It 'lists online names from the log file and ignores a half-written last line' {
+        [System.IO.File]::WriteAllText($logPath, $log + "`r`nUser '{Steam 4289046011}' disconnected. approvedUs")
+        $names = Get-OnlinePlayerNames $config
+        $names.Count | Should Be 2
+        $names[0] | Should Be 'Devin'
+    }
+    It 'reads only new lines from an offset and restarts when the log was replaced' {
+        [System.IO.File]::WriteAllText($logPath, "line one`r`n")
+        $first = Read-ServerLogChunk -Config $config -Offset 0
+        $first.Text | Should Be "line one`r`n"
+        [System.IO.File]::AppendAllText($logPath, "line two`r`npartial")
+        $second = Read-ServerLogChunk -Config $config -Offset $first.NextOffset
+        $second.Text | Should Be "line two`r`n"
+        (Read-ServerLogChunk -Config $config -Offset $second.NextOffset).Text | Should Be ''
+        [System.IO.File]::WriteAllText($logPath, "new`r`n")
+        (Read-ServerLogChunk -Config $config -Offset $second.NextOffset).Text | Should Be "new`r`n"
+    }
+    It 'returns nothing when there is no log file' {
+        $none = [pscustomobject]@{ serverPath = (Join-Path $script:Sandbox 'nope'); userName = 'L' }
+        (Get-OnlinePlayerNames $none).Count | Should Be 0
     }
 }
 

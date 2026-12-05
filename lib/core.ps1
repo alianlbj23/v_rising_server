@@ -169,8 +169,21 @@ function Invoke-Git {
         [int]$TimeoutSec = $script:GitLocalTimeoutSec,
         [hashtable]$Environment = @{}
     )
+    return (Invoke-External -FileName 'git' -DisplayName 'git' -Arguments $Arguments -WorkDir $WorkDir -TimeoutSec $TimeoutSec -Environment $Environment)
+}
+
+function Invoke-External {
+    # 執行外部程式（有時間上限），回傳 ExitCode / StdOut / StdErr / TimedOut；不丟例外
+    param(
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [Parameter(Mandatory = $true)][string]$DisplayName,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [string]$WorkDir = $script:RepoRoot,
+        [int]$TimeoutSec = 30,
+        [hashtable]$Environment = @{}
+    )
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = 'git'
+    $startInfo.FileName = $FileName
     $startInfo.Arguments = (($Arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join ' ')
     $startInfo.WorkingDirectory = $WorkDir
     $startInfo.UseShellExecute = $false
@@ -180,14 +193,14 @@ function Invoke-Git {
     $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     foreach ($key in $Environment.Keys) { $startInfo.EnvironmentVariables[$key] = [string]$Environment[$key] }
 
-    $commandText = 'git ' + $startInfo.Arguments
+    $commandText = "$DisplayName " + $startInfo.Arguments
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
     try {
         [void]$process.Start()
     }
     catch {
-        return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = "無法執行 git：$($_.Exception.Message)"; TimedOut = $false; Command = $commandText }
+        return [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = "無法執行 ${DisplayName}：$($_.Exception.Message)"; TimedOut = $false; Command = $commandText }
     }
     try {
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
@@ -352,13 +365,50 @@ function Get-LockInfo {
     }
     catch {
         Write-Warning "lock.json 讀取失敗，視為有人上鎖：$($_.Exception.Message)"
-        return [pscustomobject]@{ user = '（lock.json 損壞，無法辨識）'; machine = ''; startedAt = '' }
+        return [pscustomobject]@{ user = '（lock.json 損壞，無法辨識）'; machine = ''; startedAt = ''; address = '' }
     }
+    $address = [string](Get-JsonProperty $raw 'address' '')
+    if (-not (Test-ConnectAddress $address)) { $address = '' }
     return [pscustomobject]@{
         user      = [string](Get-JsonProperty $raw 'user' '（不明）')
         machine   = [string](Get-JsonProperty $raw 'machine' '')
         startedAt = [string](Get-JsonProperty $raw 'startedAt' '')
+        address   = $address
     }
+}
+
+function Test-ConnectAddress {
+    # lock.json 裡的連線位址只接受「Tailscale IP:埠號」這種格式
+    param([AllowNull()][AllowEmptyString()][string]$Address)
+    if (-not $Address) { return $false }
+    $parts = $Address -split ':'
+    if ($parts.Count -ne 2 -or $parts[1] -notmatch '^\d{1,5}$') { return $false }
+    $port = [int]$parts[1]
+    return ((Test-TailscaleIPv4 $parts[0]) -and $port -ge 1 -and $port -le 65535)
+}
+
+function Update-LockAddress {
+    # 開服的人把自己的連線位址補寫進 lock.json（朋友用選單 4 / 6 就看得到）。
+    # 呼叫前要先 Sync-MainBranch。回傳 $true = 有更新並上傳，$false = 不需要更新
+    param([Parameter(Mandatory = $true)]$Config, [AllowEmptyString()][string]$Address)
+    $lock = Get-LockInfo
+    if (-not (Test-ConnectAddress $Address) -or -not (Test-LockMine $lock $Config) -or $lock.address -eq $Address) { return $false }
+    Write-JsonFile (Get-ToolPath 'lock.json') ([ordered]@{ user = $lock.user; machine = $lock.machine; startedAt = $lock.startedAt; address = $Address })
+    [void](Invoke-GitChecked -Action '把 lock.json 加入 Git' -Arguments @('add', '--', 'lock.json'))
+    try {
+        Invoke-GitCommit -Message "連線位址：$($Config.userName) 於 $(Get-NowText) 更新為 $Address" -Action '建立連線位址紀錄'
+    }
+    catch {
+        [void](Invoke-Git -Arguments @('reset', '--quiet', '--', 'lock.json'))
+        [void](Invoke-Git -Arguments @('checkout', '--', 'lock.json'))
+        throw
+    }
+    $push = Invoke-Git -Arguments @('push', '--quiet', 'origin', $script:MainBranch) -TimeoutSec $script:GitNetworkTimeoutSec
+    if ($push.ExitCode -ne 0) {
+        try { Undo-LastLocalCommit -RestoreLockFile } catch { Write-Warning $_.Exception.Message }
+        Assert-GitOk $push '把連線位址上傳到 GitHub'
+    }
+    return $true
 }
 
 function Test-LockMine {
@@ -404,14 +454,16 @@ function Undo-LastLocalCommit {
 
 function Lock-Server {
     # 嘗試上鎖。回傳 @{ Acquired; Lock }。push 成功才算搶到鎖。
-    param([Parameter(Mandatory = $true)]$Config)
+    # Address：這台電腦的連線位址（Tailscale IP:埠號），抓不到就留空
+    param([Parameter(Mandatory = $true)]$Config, [AllowEmptyString()][string]$Address = '')
+    if (-not (Test-ConnectAddress $Address)) { $Address = '' }
     Sync-MainBranch
     $existing = Get-LockInfo
     if ($null -ne $existing) {
         return [pscustomobject]@{ Acquired = $false; Lock = $existing }
     }
     $now = Get-NowText
-    $lock = [ordered]@{ user = $Config.userName; machine = $env:COMPUTERNAME; startedAt = $now }
+    $lock = [ordered]@{ user = $Config.userName; machine = $env:COMPUTERNAME; startedAt = $now; address = $Address }
     Write-JsonFile (Get-ToolPath 'lock.json') $lock
     [void](Invoke-GitChecked -Action '把 lock.json 加入 Git' -Arguments @('add', '--', 'lock.json'))
     try {
@@ -810,22 +862,269 @@ function Get-ServerProcess {
     return $null
 }
 
+function Get-HostSettingsPath {
+    param([Parameter(Mandatory = $true)]$Config)
+    return (Join-Path (Get-SaveDataPath $Config) 'Settings\ServerHostSettings.json')
+}
+
+function Initialize-HostSettingsFile {
+    # 確保 save-data\Settings\ServerHostSettings.json 存在（沒有就從伺服器內建的預設檔複製）。
+    # 回傳 $true = 檔案存在可用，$false = 連預設檔都找不到
+    param([Parameter(Mandatory = $true)]$Config)
+    $target = Get-HostSettingsPath $Config
+    if (Test-Path -LiteralPath $target) { return $true }
+    $default = Join-Path $Config.serverPath 'VRisingServer_Data\StreamingAssets\Settings\ServerHostSettings.json'
+    if (-not (Test-Path -LiteralPath $default)) { return $false }
+    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force)
+    Copy-Item -LiteralPath $default -Destination $target
+    return $true
+}
+
+function Set-SecureOff {
+    # 把 ServerHostSettings.json 的 "Secure" 確保為 false，只動這一個欄位，其他內容原樣保留。
+    # 原因：Secure = true 時 Steam 登入憑證會綁定網路位址，朋友經 Tailscale 連線會出現「身份驗證錯誤」
+    #       （伺服器紀錄：k_EAuthSessionResponseAuthTicketNetworkIdentityFailure）。
+    # 回傳說明文字（有改動時）或 $null（本來就是 false）
+    param([Parameter(Mandatory = $true)]$Config)
+    $target = Get-HostSettingsPath $Config
+    if (-not (Initialize-HostSettingsFile $Config)) {
+        throw (New-ToolErrorText -What '檢查 Secure 設定' -Reason "找不到 ServerHostSettings.json，也找不到伺服器內建的預設檔" `
+                -Fix '在 Steam 對 V Rising 伺服器執行「驗證檔案完整性」後再試')
+    }
+    $text = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8)
+    $match = [regex]::Match($text, '("Secure"\s*:\s*)(true|false)', 'IgnoreCase')
+    if ($match.Success) {
+        if ($match.Groups[2].Value -ceq 'false') { return $null }
+        $text = $text.Substring(0, $match.Groups[2].Index) + 'false' + $text.Substring($match.Groups[2].Index + $match.Groups[2].Length)
+    }
+    else {
+        $brace = $text.IndexOf('{')
+        if ($brace -lt 0) {
+            throw (New-ToolErrorText -What '檢查 Secure 設定' -Reason "$target 的內容不是正確的設定檔格式" `
+                    -Fix '刪掉這個檔案後再開服，工具會用預設檔重建')
+        }
+        $text = $text.Substring(0, $brace + 1) + "`n  `"Secure`": false," + $text.Substring($brace + 1)
+    }
+    [System.IO.File]::WriteAllText($target, $text, $script:Utf8NoBom)
+    return '已自動把 ServerHostSettings.json 的 Secure 改成 false（否則朋友用 Tailscale 連線會出現「身份驗證錯誤」）'
+}
+
+function Get-ServerPort {
+    # 讀 ServerHostSettings.json 的 Port（遊戲連線埠）；讀不到就用預設 9876
+    param([Parameter(Mandatory = $true)]$Config)
+    $default = 9876
+    $target = Get-HostSettingsPath $Config
+    if (-not (Test-Path -LiteralPath $target)) { return $default }
+    $text = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8)
+    $match = [regex]::Match($text, '"Port"\s*:\s*(\d{1,5})\b')
+    if (-not $match.Success) { return $default }
+    $port = [int]$match.Groups[1].Value
+    if ($port -lt 1 -or $port -gt 65535) { return $default }
+    return $port
+}
+
+# ---------------------------------------------------------------- Tailscale 連線位址
+
+function Test-TailscaleIPv4 {
+    # Tailscale 的位址一定落在 100.64.0.0/10（100.64.x.x ～ 100.127.x.x）
+    param([AllowNull()][AllowEmptyString()][string]$Address)
+    if (-not $Address) { return $false }
+    $match = [regex]::Match($Address, '^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$')
+    if (-not $match.Success) { return $false }
+    $second = [int]$match.Groups[1].Value
+    return ($second -ge 64 -and $second -le 127 -and [int]$match.Groups[2].Value -le 255 -and [int]$match.Groups[3].Value -le 255)
+}
+
+function Find-TailscaleExe {
+    $command = Get-Command 'tailscale.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+    foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (-not $root) { continue }
+        $candidate = Join-Path $root 'Tailscale\tailscale.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+function New-TailscaleResult {
+    param([string]$Ip = '', [string]$Reason = '', [string]$Fix = '')
+    return [pscustomobject]@{ Ip = $Ip; Reason = $Reason; Fix = $Fix }
+}
+
+function ConvertFrom-TailscaleStatus {
+    # 解讀 `tailscale status --json` 的輸出。回傳 @{ Ip; Reason; Fix }，Ip 是空字串代表拿不到
+    param([AllowEmptyString()][string]$Json)
+    try {
+        $status = $Json | ConvertFrom-Json
+    }
+    catch {
+        return (New-TailscaleResult -Reason 'Tailscale 回傳了看不懂的內容' -Fix '把 Tailscale 更新到最新版後再試一次')
+    }
+    $state = [string](Get-JsonProperty $status 'BackendState' '')
+    switch ($state) {
+        'NeedsLogin' {
+            return (New-TailscaleResult -Reason 'Tailscale 有安裝，但還沒登入' `
+                    -Fix '點螢幕右下角的 Tailscale 圖示 → Log in，在瀏覽器登入後再選一次選單 6')
+        }
+        'NeedsMachineAuth' {
+            return (New-TailscaleResult -Reason '這台電腦還沒被 Tailscale 網路的管理者核准' `
+                    -Fix '請網路管理者到 Tailscale 後台（Machines 頁面）核准這台電腦')
+        }
+        'Stopped' {
+            return (New-TailscaleResult -Reason 'Tailscale 有登入，但目前是「中斷連線」狀態' `
+                    -Fix '點螢幕右下角的 Tailscale 圖示 → Connect，再選一次選單 6')
+        }
+        { $_ -in @('Starting', 'NoState', '') } {
+            return (New-TailscaleResult -Reason 'Tailscale 還在啟動中' -Fix '等 10 秒左右，再選一次選單 6')
+        }
+    }
+    $addresses = @(Get-JsonProperty $status 'TailscaleIPs' @())
+    if ($addresses.Count -eq 0) {
+        $addresses = @(Get-JsonProperty (Get-JsonProperty $status 'Self' $null) 'TailscaleIPs' @())
+    }
+    $ip = $addresses | Where-Object { Test-TailscaleIPv4 ([string]$_) } | Select-Object -First 1
+    if (-not $ip) {
+        return (New-TailscaleResult -Reason "Tailscale 狀態是「$state」，但沒有拿到 100.x.x.x 的位址" `
+                -Fix '點右下角 Tailscale 圖示確認已連線（Connected），再選一次選單 6')
+    }
+    return (New-TailscaleResult -Ip ([string]$ip))
+}
+
+function Get-TailscaleIPv4 {
+    # 抓這台電腦的 Tailscale IP。回傳 @{ Ip; Reason; Fix }；抓不到時 Ip 是空字串，Reason/Fix 說明怎麼處理
+    $exe = Find-TailscaleExe
+    if (-not $exe) {
+        return (New-TailscaleResult -Reason '這台電腦沒有安裝 Tailscale' `
+                -Fix '到 https://tailscale.com/download 下載安裝並登入（要和朋友在同一個 Tailscale 網路），再選一次選單 6')
+    }
+    $result = Invoke-External -FileName $exe -DisplayName 'tailscale' -Arguments @('status', '--json') -WorkDir $env:SystemRoot -TimeoutSec 15
+    if ($result.TimedOut -or $result.ExitCode -ne 0 -or -not $result.StdOut) {
+        $detail = (@($result.StdErr, $result.StdOut) | Where-Object { $_ }) -join ' / '
+        return (New-TailscaleResult -Reason "問不到 Tailscale 的狀態（$detail）" `
+                -Fix '確認 Tailscale 有在執行：開始功能表搜尋 Tailscale 並打開，右下角出現圖示後再選一次選單 6')
+    }
+    return (ConvertFrom-TailscaleStatus $result.StdOut)
+}
+
+function Get-ConnectAddress {
+    # 朋友在「直接連線」要輸入的位址（Tailscale IP:Port）。回傳 @{ Address; Reason; Fix }
+    param([Parameter(Mandatory = $true)]$Config)
+    $tailscale = Get-TailscaleIPv4
+    $address = ''
+    if ($tailscale.Ip) { $address = "$($tailscale.Ip):$(Get-ServerPort $Config)" }
+    return [pscustomobject]@{ Address = $address; Reason = $tailscale.Reason; Fix = $tailscale.Fix }
+}
+
+# ---------------------------------------------------------------- 線上玩家（讀伺服器紀錄）
+
+function Get-ServerLogPath {
+    param([Parameter(Mandatory = $true)]$Config)
+    return (Join-Path $Config.serverPath 'logs\VRisingServer.log')
+}
+
+function Read-ServerLogChunk {
+    # 從 Offset 開始讀伺服器紀錄（伺服器正在寫入也能讀）。回傳 @{ Text; NextOffset }
+    # 只回傳到最後一個完整的行，沒寫完的半行留到下次。檔案變短（伺服器重開）時從頭讀。
+    param([Parameter(Mandatory = $true)]$Config, [long]$Offset = 0)
+    $path = Get-ServerLogPath $Config
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        return [pscustomobject]@{ Text = ''; NextOffset = [long]0 }
+    }
+    $stream = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        if ($Offset -lt 0 -or $Offset -gt $stream.Length) { $Offset = 0 }
+        [void]$stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+        $buffer = New-Object byte[] ($stream.Length - $Offset)
+        $read = 0
+        while ($read -lt $buffer.Length) {
+            $count = $stream.Read($buffer, $read, $buffer.Length - $read)
+            if ($count -le 0) { break }
+            $read += $count
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+    $lastNewline = [Array]::LastIndexOf($buffer, [byte]10, [Math]::Max($read - 1, 0))
+    if ($read -eq 0 -or $lastNewline -lt 0) {
+        return [pscustomobject]@{ Text = ''; NextOffset = [long]$Offset }
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $lastNewline + 1)
+    return [pscustomobject]@{ Text = $text; NextOffset = [long]($Offset + $lastNewline + 1) }
+}
+
+function Get-PlayerEvents {
+    # 從伺服器紀錄文字裡挑出玩家進出事件（依發生順序）。
+    # Type：Join（進入遊戲）、Leave（離開）、AuthFailed（身份驗證失敗，沒進得來）
+    param([AllowEmptyString()][string]$LogText)
+    $events = @()
+    foreach ($line in ($LogText -split "`r?`n")) {
+        if ($line.IndexOf("User '{") -lt 0) { continue }
+        $join = [regex]::Match($line, "User '\{(?<key>[^}]+)\}' '(?<id>\d+)', approvedUserIndex: \d+, Character: '(?<name>[^']*)' connected")
+        if ($join.Success) {
+            $events += [pscustomobject]@{ Type = 'Join'; Key = $join.Groups['key'].Value; PlatformId = $join.Groups['id'].Value; Name = $join.Groups['name'].Value; Reason = '' }
+            continue
+        }
+        $leave = [regex]::Match($line, "User '\{(?<key>[^}]+)\}' disconnected\. approvedUserIndex: \d+ Reason: (?<reason>\S+)")
+        if ($leave.Success) {
+            $type = 'Leave'
+            if ($leave.Groups['reason'].Value -eq 'AuthenticationError') { $type = 'AuthFailed' }
+            $events += [pscustomobject]@{ Type = $type; Key = $leave.Groups['key'].Value; PlatformId = ''; Name = ''; Reason = $leave.Groups['reason'].Value }
+        }
+    }
+    return , $events
+}
+
+function Update-OnlinePlayers {
+    # 把事件套用到「目前線上」的表（Key → 玩家）。回傳值得顯示的事件（附上玩家顯示名稱）
+    param([Parameter(Mandatory = $true)][System.Collections.Specialized.OrderedDictionary]$Online, [AllowNull()]$Events)
+    $notable = @()
+    foreach ($playerEvent in @($Events)) {
+        if ($null -eq $playerEvent) { continue }
+        switch ($playerEvent.Type) {
+            'Join' {
+                $Online[$playerEvent.Key] = $playerEvent
+                $notable += [pscustomobject]@{ Type = 'Join'; Display = (Format-PlayerName $playerEvent) }
+            }
+            'Leave' {
+                if ($Online.Contains($playerEvent.Key)) {
+                    $notable += [pscustomobject]@{ Type = 'Leave'; Display = (Format-PlayerName $Online[$playerEvent.Key]) }
+                    $Online.Remove($playerEvent.Key)
+                }
+            }
+            'AuthFailed' {
+                if ($Online.Contains($playerEvent.Key)) { $Online.Remove($playerEvent.Key) }
+                $notable += [pscustomobject]@{ Type = 'AuthFailed'; Display = '' }
+            }
+        }
+    }
+    return , $notable
+}
+
+function Format-PlayerName {
+    param([Parameter(Mandatory = $true)]$Player)
+    if ($Player.Name) { return $Player.Name }
+    return "（還沒建立角色，Steam ID $($Player.PlatformId)）"
+}
+
+function Get-OnlinePlayerNames {
+    # 目前在伺服器裡的玩家名稱清單（伺服器沒在跑或沒人時是空陣列）
+    param([Parameter(Mandatory = $true)]$Config)
+    $online = New-Object System.Collections.Specialized.OrderedDictionary
+    $chunk = Read-ServerLogChunk -Config $Config -Offset 0
+    [void](Update-OnlinePlayers -Online $online -Events (Get-PlayerEvents $chunk.Text))
+    return , @($online.Values | ForEach-Object { Format-PlayerName $_ })
+}
+
 function Set-AutoSaveCount {
     # 確保 save-data\Settings\ServerHostSettings.json 存在，並把 AutoSaveCount 調到上限以內。
     # 回傳說明文字（有改動時）或 $null
     param([Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)]$Shared)
-    $settingsDir = Join-Path (Get-SaveDataPath $Config) 'Settings'
-    $target = Join-Path $settingsDir 'ServerHostSettings.json'
-    $created = $false
-    if (-not (Test-Path -LiteralPath $target)) {
-        $default = Join-Path $Config.serverPath 'VRisingServer_Data\StreamingAssets\Settings\ServerHostSettings.json'
-        if (-not (Test-Path -LiteralPath $default)) {
-            Write-Warning "找不到預設的 ServerHostSettings.json，無法調整 AutoSaveCount（不影響開服）。"
-            return $null
-        }
-        [void](New-Item -ItemType Directory -Path $settingsDir -Force)
-        Copy-Item -LiteralPath $default -Destination $target
-        $created = $true
+    $target = Get-HostSettingsPath $Config
+    $created = -not (Test-Path -LiteralPath $target)
+    if (-not (Initialize-HostSettingsFile $Config)) {
+        Write-Warning "找不到預設的 ServerHostSettings.json，無法調整 AutoSaveCount（不影響開服）。"
+        return $null
     }
     $text = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8)
     $match = [regex]::Match($text, '("AutoSaveCount"\s*:\s*)(\d+)')
