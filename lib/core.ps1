@@ -880,33 +880,53 @@ function Initialize-HostSettingsFile {
     return $true
 }
 
-function Set-SecureOff {
-    # 把 ServerHostSettings.json 的 "Secure" 確保為 false，只動這一個欄位，其他內容原樣保留。
-    # 原因：Secure = true 時 Steam 登入憑證會綁定網路位址，朋友經 Tailscale 連線會出現「身份驗證錯誤」
-    #       （伺服器紀錄：k_EAuthSessionResponseAuthTicketNetworkIdentityFailure）。
-    # 回傳說明文字（有改動時）或 $null（本來就是 false）
-    param([Parameter(Mandatory = $true)]$Config)
+function Set-HostSettingOff {
+    # 把 ServerHostSettings.json 的某個 true/false 欄位確保為 false，只動這一個欄位，其他內容原樣保留。
+    # 回傳 $true = 有改動，$false = 本來就是 false
+    param([Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z]+$')][string]$Name)
     $target = Get-HostSettingsPath $Config
     if (-not (Initialize-HostSettingsFile $Config)) {
-        throw (New-ToolErrorText -What '檢查 Secure 設定' -Reason "找不到 ServerHostSettings.json，也找不到伺服器內建的預設檔" `
+        throw (New-ToolErrorText -What "檢查 $Name 設定" -Reason "找不到 ServerHostSettings.json，也找不到伺服器內建的預設檔" `
                 -Fix '在 Steam 對 V Rising 伺服器執行「驗證檔案完整性」後再試')
     }
     $text = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8)
-    $match = [regex]::Match($text, '("Secure"\s*:\s*)(true|false)', 'IgnoreCase')
+    $match = [regex]::Match($text, "(`"$Name`"\s*:\s*)(true|false)", 'IgnoreCase')
     if ($match.Success) {
-        if ($match.Groups[2].Value -ceq 'false') { return $null }
+        if ($match.Groups[2].Value -ceq 'false') { return $false }
         $text = $text.Substring(0, $match.Groups[2].Index) + 'false' + $text.Substring($match.Groups[2].Index + $match.Groups[2].Length)
     }
     else {
+        # 欄位不在檔案裡時伺服器會用預設值（true），所以補上一行
         $brace = $text.IndexOf('{')
         if ($brace -lt 0) {
-            throw (New-ToolErrorText -What '檢查 Secure 設定' -Reason "$target 的內容不是正確的設定檔格式" `
+            throw (New-ToolErrorText -What "檢查 $Name 設定" -Reason "$target 的內容不是正確的設定檔格式" `
                     -Fix '刪掉這個檔案後再開服，工具會用預設檔重建')
         }
-        $text = $text.Substring(0, $brace + 1) + "`n  `"Secure`": false," + $text.Substring($brace + 1)
+        $text = $text.Substring(0, $brace + 1) + "`n  `"$Name`": false," + $text.Substring($brace + 1)
     }
     [System.IO.File]::WriteAllText($target, $text, $script:Utf8NoBom)
-    return '已自動把 ServerHostSettings.json 的 Secure 改成 false（否則朋友用 Tailscale 連線會出現「身份驗證錯誤」）'
+    return $true
+}
+
+function Set-SecureOff {
+    # Secure = VAC 反作弊。保持 false。回傳說明文字（有改動時）或 $null
+    param([Parameter(Mandatory = $true)]$Config)
+    if (Set-HostSettingOff -Config $Config -Name 'Secure') {
+        return '已自動把 ServerHostSettings.json 的 Secure 改成 false'
+    }
+    return $null
+}
+
+function Set-AuthenticateOff {
+    # Authenticate = 伺服器要不要向 Steam 查驗玩家的登入憑證。
+    # 憑證綁的是玩家連線的位址（Tailscale IP），和伺服器在 Steam 那邊的位址對不上，
+    # 朋友就會出現「身份驗證錯誤」（伺服器紀錄：k_EAuthSessionResponseAuthTicketNetworkIdentityFailure）。
+    # 只把 Secure 設成 false 沒有用，要關的是這一個。回傳說明文字（有改動時）或 $null
+    param([Parameter(Mandatory = $true)]$Config)
+    if (Set-HostSettingOff -Config $Config -Name 'Authenticate') {
+        return '已自動把 ServerHostSettings.json 的 Authenticate 改成 false（否則朋友用 Tailscale 連線會出現「身份驗證錯誤」）'
+    }
+    return $null
 }
 
 function Get-ServerPort {

@@ -346,6 +346,20 @@ Describe 'Secure setting and connection address' {
         Set-SecureOff -Config $config | Should Match 'Secure 改成 false'
         [System.IO.File]::ReadAllText($settingsPath) | Should Be $before.Replace('"Secure": true', '"Secure": false')
     }
+    It 'adds Authenticate false when missing, flips it when true, and keeps everything else' {
+        $before = [System.IO.File]::ReadAllText($settingsPath)
+        Set-AuthenticateOff -Config $config | Should Match 'Authenticate 改成 false'
+        $json = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+        $json.Authenticate | Should Be $false
+        $json.Name | Should Be 'My Server'
+        $json.Rcon.Enabled | Should Be $false
+        Set-AuthenticateOff -Config $config | Should Be $null
+        $flipped = [System.IO.File]::ReadAllText($settingsPath).Replace('"Authenticate": false', '"Authenticate": true')
+        [System.IO.File]::WriteAllText($settingsPath, $flipped)
+        Set-AuthenticateOff -Config $config | Should Match 'false'
+        [System.IO.File]::ReadAllText($settingsPath) | Should Be $flipped.Replace('"Authenticate": true', '"Authenticate": false')
+        [System.IO.File]::WriteAllText($settingsPath, $before.Replace('"Secure": true', '"Secure": false'))
+    }
     It 'does nothing when Secure is already false' {
         $before = [System.IO.File]::ReadAllText($settingsPath)
         Set-SecureOff -Config $config | Should Be $null

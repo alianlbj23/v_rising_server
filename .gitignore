@@ -10,3 +10,6 @@ backups/
 logs/
 *.log
 save-data/
+
+# 朋友端連線檢查記住的上次位址，不上傳
+client-check-last.txt

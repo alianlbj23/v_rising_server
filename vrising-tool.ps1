@@ -230,9 +230,10 @@ function Invoke-OpenServer {
             if (-not $resume) { Unlock-AfterFailure -UserName $Config.userName -Why '使用者取消' -Lock $lockResult.Lock }
             return
         }
-        # 下載的設定檔可能把 Secure 帶回 true，所以每次開服前都檢查
-        $secureNote = Set-SecureOff -Config $Config
-        if ($secureNote) { Write-Warn $secureNote }
+        # 下載的設定檔可能把這兩個欄位帶回 true，所以每次開服前都檢查
+        foreach ($settingNote in @((Set-SecureOff -Config $Config), (Set-AuthenticateOff -Config $Config))) {
+            if ($settingNote) { Write-Warn $settingNote }
+        }
         $note = Set-AutoSaveCount -Config $Config -Shared $Shared
         if ($note) { Write-Info $note }
         Write-Step '啟動伺服器...'
@@ -531,7 +532,7 @@ function Write-PlayerEvent {
         'Leave' { Write-Warn "[$time] 離開了：$($PlayerEvent.Display)" }
         'AuthFailed' {
             Write-Fail "[$time] 有人連線失敗：身份驗證錯誤（沒進得來）"
-            Write-Fail '           通常是 Secure 設定的問題：用選單 2 關服、再用選單 1 重開，工具會自動把 Secure 改成 false。'
+            Write-Fail '           通常是伺服器的 Authenticate 設定還沒生效：用選單 2 關服、再用選單 1 重開，工具會自動改好。'
         }
     }
 }
