@@ -1,0 +1,12 @@
+# 每台電腦不同的設定，不上傳
+config.json
+
+# 工具的本機紀錄與備份，不上傳
+.state.json
+backups/
+
+# 伺服器記錄檔與存檔資料夾一律不進 main 分支
+# （存檔由工具整理後放到 saves 分支，不是直接 add）
+logs/
+*.log
+save-data/
