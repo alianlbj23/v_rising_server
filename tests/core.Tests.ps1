@@ -166,6 +166,7 @@ Describe 'Local save handling' {
     }
     It 'snapshots only the newest save plus settings, never logs' {
         $target = Join-Path $script:Sandbox 'snapshot'
+        [System.IO.File]::WriteAllText((Join-Path $script:ServerA 'save-data\Settings\ServerGameSettings.json.20260101-000000.bak'), '{}')
         [void](New-SaveSnapshot -Config $script:ConfigA -Shared $shared -Destination $target)
         $files = @(Get-ChildItem -LiteralPath $target -File -Recurse | ForEach-Object { $_.FullName.Substring($target.Length + 1) } | Sort-Object)
         ($files -join ';') | Should Be 'Saves\v4\world1\AutoSave_1.save.gz;Saves\v4\world1\SessionId.json;Settings\adminlist.txt'

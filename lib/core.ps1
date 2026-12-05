@@ -580,7 +580,8 @@ function New-SaveSnapshot {
 
     $settingsDir = Join-Path $saveData 'Settings'
     if (Test-Path -LiteralPath $settingsDir -PathType Container) {
-        foreach ($file in @(Get-ChildItem -LiteralPath $settingsDir -File -Recurse)) {
+        # .bak 是設定工具或手動留下的備份，只留在本機，不上傳
+        foreach ($file in @(Get-ChildItem -LiteralPath $settingsDir -File -Recurse | Where-Object { $_.Extension -ne '.bak' })) {
             $relative = $file.FullName.Substring($saveData.Length).TrimStart('\')
             $target = Join-Path $Destination $relative
             [void](New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force)
