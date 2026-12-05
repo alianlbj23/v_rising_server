@@ -172,10 +172,10 @@ function Sync-SaveBeforePlay {
 
 function Unlock-AfterFailure {
     # 開服流程中途失敗時，把剛上的鎖還回去
-    param([string]$UserName, [string]$Why)
+    param([string]$UserName, [string]$Why, $Lock)
     Write-Step '把鎖還回去...'
     try {
-        [void](Unlock-Server -Message "解鎖：$UserName 於 $(Get-NowText) 開服未成功（$Why）")
+        [void](Unlock-Server -Message "解鎖：$UserName 於 $(Get-NowText) 開服未成功（$Why）" -ExpectedLock $Lock)
         Write-Ok '已解鎖，其他人可以開服。'
     }
     catch {
@@ -201,7 +201,7 @@ function Invoke-OpenServer {
             $resume = $true
         }
         else {
-            Write-Fail "無法開服：$(Format-LockText $lockResult.Lock)，正在開伺服器。"
+            Write-Fail "無法開服，因為有人正在開：$(Format-LockText $lockResult.Lock)"
             Write-Info '請等對方關服（選單 2）之後再試。如果對方電腦當機了，和對方確認後可用選單 5 強制解鎖。'
             return
         }
@@ -213,7 +213,7 @@ function Invoke-OpenServer {
     try {
         if (-not (Sync-SaveBeforePlay -Config $Config -Shared $Shared)) {
             Write-Warn '已取消開服。'
-            if (-not $resume) { Unlock-AfterFailure -UserName $Config.userName -Why '使用者取消' }
+            if (-not $resume) { Unlock-AfterFailure -UserName $Config.userName -Why '使用者取消' -Lock $lockResult.Lock }
             return
         }
         $note = Set-AutoSaveCount -Config $Config -Shared $Shared
@@ -223,7 +223,7 @@ function Invoke-OpenServer {
     }
     catch {
         Write-Fail $_.Exception.Message
-        if (-not $resume) { Unlock-AfterFailure -UserName $Config.userName -Why '發生錯誤' }
+        if (-not $resume) { Unlock-AfterFailure -UserName $Config.userName -Why '發生錯誤' -Lock $lockResult.Lock }
         return
     }
     Write-Ok "伺服器已啟動（程序編號 $($process.Id)），會另外跳出一個黑色視窗，那就是伺服器。"
@@ -252,6 +252,10 @@ function Invoke-CloseServer {
             Write-Info '伺服器沒有在跑，本機也沒有存檔，沒有東西需要上傳。'
             return
         }
+        $decision = Get-SyncDecision -RemoteCommit (Get-RemoteSavesHead) -State (Read-ToolState) -LocalFingerprint (Get-LocalSaveFingerprint $Config $Shared)
+        if ($decision -eq 'Download' -or $decision -eq 'Conflict') {
+            Write-Fail '警告：雲端有一份「這台電腦沒下載過」的新存檔，很可能是別人後來玩的進度！繼續的話會把它蓋掉。'
+        }
         Write-Warn '如果繼續，會把這台電腦的存檔上傳成「最新進度」，取代雲端上的存檔。'
         Write-Info '  1. 我確定這台電腦的存檔是最新的，繼續'
         Write-Info '  0. 取消'
@@ -260,7 +264,7 @@ function Invoke-CloseServer {
 
     if ($null -ne $process) {
         $stopRequestedAt = Get-Date
-        Write-Step '通知伺服器存檔並關閉（等同在伺服器視窗按 Ctrl+C，不是強制結束）...'
+        Write-Step '通知伺服器存檔並關閉（請伺服器自己存檔後結束，不是強制結束）...'
         Send-ServerStopSignal -ProcessId $process.Id
         Write-Info '等待伺服器存檔並完全結束（通常 10～60 秒）'
         $exited = Wait-ServerExit -Config $Config -TimeoutSec 180
@@ -310,7 +314,7 @@ function Invoke-CloseServer {
 
     Write-Step '解鎖...'
     try {
-        $removed = Unlock-Server -Message "解鎖：$($Config.userName) 於 $(Get-NowText) 關伺服器並上傳存檔"
+        $removed = Unlock-Server -Message "解鎖：$($Config.userName) 於 $(Get-NowText) 關伺服器並上傳存檔" -ExpectedLock $lock
     }
     catch {
         Write-Fail $_.Exception.Message
@@ -399,7 +403,7 @@ function Invoke-ForceUnlock {
     $typed = Read-Line '請輸入'
     if ($typed -cne 'UNLOCK') { Write-Info '輸入不是 UNLOCK，已取消，鎖沒有變動。'; return }
 
-    $removed = Unlock-Server -Message "強制解鎖：$($Config.userName) 於 $(Get-NowText) 解除 $($lock.user) 的鎖"
+    $removed = Unlock-Server -Message "強制解鎖：$($Config.userName) 於 $(Get-NowText) 解除 $($lock.user) 的鎖" -ExpectedLock $lock
     if ($removed) {
         Write-Ok '已強制解鎖。'
         Write-Warn "提醒：$($lock.user) 當機前沒上傳的進度不在雲端；下一個開服的人會從雲端最後一份存檔開始。"

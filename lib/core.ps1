@@ -8,7 +8,7 @@ $script:RepoRoot = $null
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $script:GitLocalTimeoutSec = 60
 $script:GitNetworkTimeoutSec = 300
-$script:BackupKeepCount = 5
+$script:BackupKeepCount = 3
 
 function Initialize-Tool {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
@@ -112,8 +112,8 @@ function Read-SharedSettings {
     $saveName = [string](Get-JsonProperty $raw 'saveName' 'world1')
     $autoSaveCount = Get-JsonProperty $raw 'autoSaveCount' 5
     $keepSaveVersions = Get-JsonProperty $raw 'keepSaveVersions' 5
-    if ($serverName -match '["\r\n]' -or [string]::IsNullOrWhiteSpace($serverName)) {
-        throw (New-ToolErrorText -What '讀取 shared.json' -Reason 'serverName 不能是空的，也不能有雙引號' -Fix '修改 shared.json 的 serverName')
+    if ($serverName -match '["\r\n]|\\$' -or [string]::IsNullOrWhiteSpace($serverName)) {
+        throw (New-ToolErrorText -What '讀取 shared.json' -Reason 'serverName 不能是空的、不能有雙引號、不能用 \ 結尾' -Fix '修改 shared.json 的 serverName')
     }
     if ($saveName -notmatch '^[A-Za-z0-9_\-]{1,40}$') {
         throw (New-ToolErrorText -What '讀取 shared.json' -Reason 'saveName 只能用英文、數字、底線、減號' -Fix '修改 shared.json 的 saveName')
@@ -321,6 +321,12 @@ function Sync-MainBranch {
     # 抓 GitHub 上最新的鎖狀態與工具版本
     [void](Invoke-GitChecked -Action '從 GitHub 抓最新狀態' -TimeoutSec $script:GitNetworkTimeoutSec `
             -Arguments @('pull', '--ff-only', '--quiet', 'origin', $script:MainBranch))
+    # 本機不可以有「沒推上 GitHub」的紀錄，否則本機看到的鎖和 GitHub 上的會不一致
+    $ahead = Invoke-GitChecked -Action '比對本機與 GitHub' -Arguments @('rev-list', '--count', "origin/$($script:MainBranch)..HEAD")
+    if ($ahead -ne '0') {
+        throw (New-ToolErrorText -What '比對本機與 GitHub' -Reason "這台電腦有 $ahead 筆紀錄沒有成功傳到 GitHub（可能是上次操作中斷）" `
+                -Fix "在工具資料夾開 Git Bash 執行 git reset --mixed origin/$($script:MainBranch) 後再試；不確定就截圖給管理者")
+    }
 }
 
 function Invoke-GitCommit {
@@ -345,6 +351,7 @@ function Get-LockInfo {
         $raw = Read-JsonFile $path
     }
     catch {
+        Write-Warning "lock.json 讀取失敗，視為有人上鎖：$($_.Exception.Message)"
         return [pscustomobject]@{ user = '（lock.json 損壞，無法辨識）'; machine = ''; startedAt = '' }
     }
     return [pscustomobject]@{
@@ -382,8 +389,8 @@ function Undo-LastLocalCommit {
     param([switch]$RestoreLockFile)
     $reset = Invoke-Git -Arguments @('reset', '--quiet', '--mixed', 'HEAD~1')
     if ($reset.ExitCode -ne 0) {
-        Write-Warning "收回本機 commit 失敗：$($reset.StdErr)"
-        return
+        throw (New-ToolErrorText -What '收回沒傳成功的本機紀錄' -Reason '上傳到 GitHub 失敗，而且本機紀錄也收不回來' `
+                -Fix "在工具資料夾開 Git Bash 執行 git reset --mixed origin/$($script:MainBranch) 後再試" -Detail $reset.StdErr)
     }
     $lockPath = Get-ToolPath 'lock.json'
     if ($RestoreLockFile) {
@@ -417,7 +424,7 @@ function Lock-Server {
     }
     $push = Invoke-Git -Arguments @('push', '--quiet', 'origin', $script:MainBranch) -TimeoutSec $script:GitNetworkTimeoutSec
     if ($push.ExitCode -ne 0) {
-        Undo-LastLocalCommit
+        try { Undo-LastLocalCommit } catch { Write-Warning $_.Exception.Message }
         Assert-GitOk $push '把鎖上傳到 GitHub（沒有上鎖成功，伺服器不會開）'
     }
     return [pscustomobject]@{ Acquired = $true; Lock = [pscustomobject]$lock }
@@ -425,9 +432,15 @@ function Lock-Server {
 
 function Unlock-Server {
     # 刪除 lock.json 並 push。回傳 $true = 有刪到鎖，$false = 本來就沒有鎖
-    param([Parameter(Mandatory = $true)][string]$Message)
+    # ExpectedLock：呼叫端先前看到的那把鎖。GitHub 上的鎖若已換成別把（別人剛開服），拒絕刪除。
+    param([Parameter(Mandatory = $true)][string]$Message, [Parameter(Mandatory = $true)][AllowNull()]$ExpectedLock)
     Sync-MainBranch
-    if (-not (Test-Path -LiteralPath (Get-ToolPath 'lock.json'))) { return $false }
+    $current = Get-LockInfo
+    if ($null -eq $current) { return $false }
+    if ($null -eq $ExpectedLock -or $current.user -ne $ExpectedLock.user -or $current.machine -ne $ExpectedLock.machine -or $current.startedAt -ne $ExpectedLock.startedAt) {
+        throw (New-ToolErrorText -What '解鎖' -Reason "GitHub 上的鎖已經換人了：$(Format-LockText $current)" `
+                -Fix '沒有動到對方的鎖。用選單 4 確認現在是誰在開，並和對方聯絡')
+    }
     [void](Invoke-GitChecked -Action '刪除 lock.json' -Arguments @('rm', '--quiet', '--', 'lock.json'))
     try {
         Invoke-GitCommit -Message $Message -Action '建立解鎖紀錄'
@@ -439,7 +452,7 @@ function Unlock-Server {
     }
     $push = Invoke-Git -Arguments @('push', '--quiet', 'origin', $script:MainBranch) -TimeoutSec $script:GitNetworkTimeoutSec
     if ($push.ExitCode -ne 0) {
-        Undo-LastLocalCommit -RestoreLockFile
+        try { Undo-LastLocalCommit -RestoreLockFile } catch { Write-Warning $_.Exception.Message }
         Assert-GitOk $push '把解鎖結果上傳到 GitHub（鎖還在）'
     }
     return $true
@@ -528,11 +541,15 @@ function New-SaveSnapshot {
 function Backup-LocalSave {
     # 覆蓋本機存檔前先備份到工具資料夾的 backups\（不上傳），只留最近幾份
     param([Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)]$Shared)
-    if ($null -eq (Get-SaveDirectory $Config $Shared)) { return $null }
+    $saveDir = Get-SaveDirectory $Config $Shared
+    if ($null -eq $saveDir) { return $null }
     $backupRoot = Get-ToolPath 'backups'
     $target = Join-Path $backupRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
-    [void](New-Item -ItemType Directory -Path $target -Force)
+    # 先放設定與最新存檔，再補上其餘的自動存檔（下載時它們都會被換掉）
     [void](New-SaveSnapshot -Config $Config -Shared $Shared -Destination $target)
+    $saveData = Get-SaveDataPath $Config
+    $targetDir = Join-Path $target $saveDir.Substring($saveData.Length).TrimStart('\')
+    foreach ($file in @(Get-AutoSaveFiles $saveDir)) { Copy-Item -LiteralPath $file.FullName -Destination $targetDir -Force }
     $old = @(Get-ChildItem -LiteralPath $backupRoot -Directory | Sort-Object Name -Descending | Select-Object -Skip $script:BackupKeepCount)
     foreach ($dir in $old) { Remove-Item -LiteralPath $dir.FullName -Recurse -Force }
     return $target
@@ -552,7 +569,23 @@ function Install-SaveSnapshot {
     }
     $saveData = Get-SaveDataPath $Config
     $snapshotRoot = (Resolve-Path -LiteralPath $SnapshotDir).Path.TrimEnd('\')
-    foreach ($group in ($saveFiles | Group-Object DirectoryName)) {
+    $groups = @($saveFiles | Group-Object DirectoryName)
+    # 先檢查：本機若有「版本號更大」的同名存檔資料夾，伺服器會讀那個而不是下載的這份
+    foreach ($group in $groups) {
+        $relativeDir = $group.Name.Substring($snapshotRoot.Length).TrimStart('\')
+        $match = [regex]::Match($relativeDir, '^Saves\\v(\d+)\\(.+)$')
+        if (-not $match.Success) { continue }
+        $savesRoot = Join-Path $saveData 'Saves'
+        if (-not (Test-Path -LiteralPath $savesRoot -PathType Container)) { continue }
+        foreach ($versionDir in @(Get-ChildItem -LiteralPath $savesRoot -Directory | Where-Object { $_.Name -match '^v\d+$' })) {
+            $localVersion = [int]$versionDir.Name.Substring(1)
+            if ($localVersion -gt [int]$match.Groups[1].Value -and @(Get-AutoSaveFiles (Join-Path $versionDir.FullName $match.Groups[2].Value)).Count -gt 0) {
+                throw (New-ToolErrorText -What '套用下載的存檔' -Reason "雲端存檔是舊版遊戲格式（v$($match.Groups[1].Value)），這台電腦已有較新格式（v$localVersion）的存檔" `
+                        -Fix '請大家都把 V Rising 伺服器更新到同一版，再由存檔最新的人開服並關服上傳一次')
+            }
+        }
+    }
+    foreach ($group in $groups) {
         $relativeDir = $group.Name.Substring($snapshotRoot.Length).TrimStart('\')
         $targetDir = Join-Path $saveData $relativeDir
         [void](New-Item -ItemType Directory -Path $targetDir -Force)
@@ -731,8 +764,14 @@ function Publish-Saves {
         $lease = "--force-with-lease=refs/heads/$($script:SavesBranch):$remoteHead"
         [void](Invoke-GitChecked -Action '上傳存檔到 GitHub' -TimeoutSec $script:GitNetworkTimeoutSec `
                 -Arguments @('push', '--quiet', $lease, 'origin', "$($newCommit):refs/heads/$($script:SavesBranch)"))
-        [void](Invoke-GitChecked -Action '更新本機存檔紀錄' -Arguments @('update-ref', "refs/remotes/origin/$($script:SavesBranch)", $newCommit))
-        Save-ToolState -LastSyncedCommit $newCommit -LocalFingerprint $fingerprint
+        # 到這裡雲端已經更新成功；本機紀錄寫不進去只提醒，不當成上傳失敗
+        try {
+            [void](Invoke-GitChecked -Action '更新本機存檔紀錄' -Arguments @('update-ref', "refs/remotes/origin/$($script:SavesBranch)", $newCommit))
+            Save-ToolState -LastSyncedCommit $newCommit -LocalFingerprint $fingerprint
+        }
+        catch {
+            Write-Warning "存檔已上傳成功，但本機同步紀錄沒寫入（下次開服可能會多問一次要用哪份存檔）：$($_.Exception.Message)"
+        }
         return [pscustomobject]@{ Uploaded = $true; Commit = $newCommit; FileName = $snapshot.LatestFile.Name }
     }
     finally {
@@ -829,18 +868,18 @@ function Start-GameServer {
 }
 
 function Send-ServerStopSignal {
-    # 對伺服器視窗送出 Ctrl+C（等同在伺服器視窗按 Ctrl+C），伺服器會先存檔再關
+    # 對伺服器視窗送出 Ctrl+Break，伺服器會先存檔（SaveOnExit）再自己關閉
     param([Parameter(Mandatory = $true)][int]$ProcessId)
-    $helper = Join-Path $PSScriptRoot 'send-ctrlc.ps1'
+    $helper = Join-Path $PSScriptRoot 'send-stop-signal.ps1'
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ProcessId {1}' -f $helper, $ProcessId
     $helperProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (-not $helperProcess.WaitForExit(30000)) {
         try { $helperProcess.Kill() } catch { Write-Verbose $_.Exception.Message }
-        throw (New-ToolErrorText -What '通知伺服器關閉' -Reason '送出關閉訊號的小程式沒有回應' -Fix '改成手動：點一下伺服器的黑色視窗，按 Ctrl+C，等它自己關掉後再選一次選單 2')
+        throw (New-ToolErrorText -What '通知伺服器關閉' -Reason '送出關閉訊號的小程式沒有回應' -Fix '改成手動：點一下伺服器的黑色視窗，按 Ctrl+C（或 Ctrl+Break），等它自己關掉後再選一次選單 2')
     }
     if ($helperProcess.ExitCode -ne 0) {
         throw (New-ToolErrorText -What '通知伺服器關閉' -Reason "無法對伺服器視窗送出關閉訊號（代碼 $($helperProcess.ExitCode)）" `
-                -Fix '改成手動：點一下伺服器的黑色視窗，按 Ctrl+C，等它自己關掉後再選一次選單 2')
+                -Fix '改成手動：點一下伺服器的黑色視窗，按 Ctrl+C（或 Ctrl+Break），等它自己關掉後再選一次選單 2')
     }
 }
 

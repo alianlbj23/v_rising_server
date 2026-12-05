@@ -202,11 +202,15 @@ Describe 'Lock' {
     }
     It 'unlocks and then lets the other player lock' {
         Use-PlayerA
-        Unlock-Server -Message 'unlock A' | Should Be $true
-        Unlock-Server -Message 'unlock A again' | Should Be $false
+        Unlock-Server -Message 'unlock A' -ExpectedLock (Get-LockInfo) | Should Be $true
+        Unlock-Server -Message 'unlock A again' -ExpectedLock $null | Should Be $false
         Use-PlayerB
         (Lock-Server -Config $script:ConfigB).Acquired | Should Be $true
-        Unlock-Server -Message 'unlock B' | Should Be $true
+        $stale = [pscustomobject]@{ user = 'someone-else'; machine = 'PC'; startedAt = 'earlier' }
+        { Unlock-Server -Message 'wrong owner' -ExpectedLock $stale } | Should Throw '換人'
+        { Unlock-Server -Message 'no expectation' -ExpectedLock $null } | Should Throw '換人'
+        Test-Path (Join-Path $script:CloneB 'lock.json') | Should Be $true
+        Unlock-Server -Message 'unlock B' -ExpectedLock (Get-LockInfo) | Should Be $true
     }
     It 'fails cleanly when two players race for the lock' {
         Use-PlayerA
@@ -228,7 +232,7 @@ Describe 'Lock' {
     }
     It 'cleans up the race test lock' {
         Use-PlayerB
-        Unlock-Server -Message 'unlock B' | Should Be $true
+        Unlock-Server -Message 'unlock B' -ExpectedLock (Get-LockInfo) | Should Be $true
     }
 }
 
@@ -274,6 +278,7 @@ Describe 'Save upload and download' {
         $names = @(Get-ChildItem (Join-Path $script:ServerA 'save-data\Saves\v4\world1') -File -Filter 'AutoSave_*' | ForEach-Object { $_.Name })
         ($names -join ';') | Should Be 'AutoSave_2.save.gz'
         Test-Path (Join-Path $result.BackupPath 'Saves\v4\world1\AutoSave_1.save.gz') | Should Be $true
+        Test-Path (Join-Path $result.BackupPath 'Saves\v4\world1\AutoSave_0.save.gz') | Should Be $true
     }
     It 'keeps only the newest keepSaveVersions commits on the saves branch' {
         Use-PlayerA
