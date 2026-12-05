@@ -1,0 +1,6 @@
+{
+  "DeathContainerPermission": "OnlySelf",
+  "Death_DurabilityFactorLoss": 0.0,
+  "BloodEssenceYieldModifier": 2.0,
+  "CastleBloodEssenceDrainModifier": 0.5
+}

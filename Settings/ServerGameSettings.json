@@ -1,0 +1,23 @@
+{
+  "DeathContainerPermission": "OnlySelf",
+  "Death_DurabilityFactorLoss": 0.0,
+  "BloodEssenceYieldModifier": 2.0,
+  "CastleBloodEssenceDrainModifier": 0.5,
+  "TeleportBoundItems": false,
+  "BatBoundItems": true,
+  "InventoryStacksModifier": 3.0,
+  "AllWaypointsUnlocked": true,
+  "MaterialYieldModifier_Global": 2.0,
+  "CraftRateModifier": 2.0,
+  "RefinementRateModifier": 2.0,
+  "BuildCostModifier": 0.5,
+  "RecipeCostModifier": 0.5,
+  "ResearchCostModifier": 0.5,
+  "ServantConvertRateModifier": 2.0,
+  "GameModeType": "PvE",
+  "CastleDecayRateModifier": 0.0,
+  "InactivityKillEnabled": false,
+  "DurabilityDrainModifier": 0.5,
+  "SunDamageModifier": 0.5,
+  "BloodDrainModifier": 0.5
+}

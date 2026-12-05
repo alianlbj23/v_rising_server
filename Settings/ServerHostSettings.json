@@ -1,4 +1,6 @@
 {
+  "LanMode": true,
+  "Authenticate": false,
   "Name": "V Rising Server",
   "Description": "",
   "Port": 9876,
