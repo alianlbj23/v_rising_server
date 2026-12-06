@@ -4,7 +4,7 @@
   "BloodEssenceYieldModifier": 2.0,
   "CastleBloodEssenceDrainModifier": 0.5,
   "TeleportBoundItems": false,
-  "BatBoundItems": true,
+  "BatBoundItems": false,
   "InventoryStacksModifier": 3.0,
   "AllWaypointsUnlocked": true,
   "MaterialYieldModifier_Global": 2.0,
@@ -19,5 +19,6 @@
   "InactivityKillEnabled": false,
   "DurabilityDrainModifier": 0.5,
   "SunDamageModifier": 0.5,
-  "BloodDrainModifier": 0.5
+  "BloodDrainModifier": 0.5,
+  "RelicSpawnType": "Plentiful"
 }
